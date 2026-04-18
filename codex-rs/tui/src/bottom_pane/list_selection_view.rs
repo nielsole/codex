@@ -962,9 +962,42 @@ impl Renderable for ListSelectionView {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.render_with_selection_visible(area, buf, true);
+    }
+}
+
+impl ListSelectionView {
+    /// Render the list. When `selection_visible` is false, the currently
+    /// selected row is drawn with the same style as unselected rows (no
+    /// cyan+bold highlight). Internal selection state is preserved — only
+    /// the visual representation is suppressed. This is used by callers
+    /// (e.g. `ApprovalOverlay`) that want to hide the highlight while a
+    /// short arming/debounce window is active.
+    pub(crate) fn render_with_selection_visible(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        selection_visible: bool,
+    ) {
         if area.height == 0 || area.width == 0 {
             return;
         }
+
+        // When the caller wants the selection highlight hidden (e.g. while
+        // a short debounce window is active), shadow `self.state` with the
+        // same scroll offset but no selected index *for the row renderers*.
+        // We intentionally keep `self.state` for layout/measurement so that
+        // height and scroll behavior are unchanged — only the cyan+bold
+        // highlight is suppressed.
+        let unselected_state = ScrollState {
+            selected_idx: None,
+            scroll_top: self.state.scroll_top,
+        };
+        let render_state = if selection_visible {
+            &self.state
+        } else {
+            &unselected_state
+        };
 
         let note_width = area.width.saturating_sub(2);
         let note_lines = self
@@ -1081,7 +1114,7 @@ impl Renderable for ListSelectionView {
                     render_area,
                     buf,
                     &rows,
-                    &self.state,
+                    render_state,
                     render_area.height as usize,
                     "no matches",
                     column_width,
@@ -1090,7 +1123,7 @@ impl Renderable for ListSelectionView {
                     render_area,
                     buf,
                     &rows,
-                    &self.state,
+                    render_state,
                     render_area.height as usize,
                     "no matches",
                     column_width,

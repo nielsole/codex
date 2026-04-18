@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::app_event::AppEvent;
@@ -17,6 +20,13 @@ use crate::key_hint::KeyBinding;
 use crate::render::highlight::highlight_bash_to_lines;
 use crate::render::renderable::ColumnRenderable;
 use crate::render::renderable::Renderable;
+use crate::tui::FrameRequester;
+
+/// Sliding debounce window. Any key the user presses while the overlay is
+/// "disarmed" is swallowed, rings the terminal bell, and resets this timer —
+/// so a user actively typing keeps the overlay disarmed until they stop for
+/// a full `ARMING_DELAY`. See issue openai/codex#7744.
+const ARMING_DELAY: Duration = Duration::from_millis(500);
 use codex_features::Features;
 use codex_protocol::ThreadId;
 use codex_protocol::mcp::RequestId;
@@ -139,10 +149,20 @@ pub(crate) struct ApprovalOverlay {
     current_complete: bool,
     done: bool,
     features: Features,
+    frame_requester: FrameRequester,
+    /// Earliest moment at which keypresses are allowed to activate a
+    /// selection. Reset on each new request *and* on each suppressed
+    /// keystroke so the window slides forward while the user is typing.
+    armed_at: Instant,
 }
 
 impl ApprovalOverlay {
-    pub fn new(request: ApprovalRequest, app_event_tx: AppEventSender, features: Features) -> Self {
+    pub fn new(
+        request: ApprovalRequest,
+        app_event_tx: AppEventSender,
+        features: Features,
+        frame_requester: FrameRequester,
+    ) -> Self {
         let mut view = Self {
             current_request: None,
             queue: Vec::new(),
@@ -152,6 +172,8 @@ impl ApprovalOverlay {
             current_complete: false,
             done: false,
             features,
+            frame_requester,
+            armed_at: Instant::now(),
         };
         view.set_current(request);
         view
@@ -185,6 +207,27 @@ impl ApprovalOverlay {
         self.current_request = Some(request);
         self.options = options;
         self.list = ListSelectionView::new(params, self.app_event_tx.clone());
+        self.disarm();
+    }
+
+    /// Start (or restart) the arming window and request a redraw once it
+    /// expires so the selection-highlight/no-highlight transition happens
+    /// even in the absence of further user input.
+    fn disarm(&mut self) {
+        self.armed_at = Instant::now() + ARMING_DELAY;
+        self.frame_requester.schedule_frame_in(ARMING_DELAY);
+    }
+
+    fn is_armed(&self) -> bool {
+        Instant::now() >= self.armed_at
+    }
+
+    /// Emit a terminal BEL. Failures are swallowed — losing a bell is never
+    /// worth interrupting the overlay.
+    fn ring_bell() {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(b"\x07");
+        let _ = stdout.flush();
     }
 
     fn build_options(
@@ -453,6 +496,14 @@ impl ApprovalOverlay {
 
 impl BottomPaneView for ApprovalOverlay {
     fn handle_key_event(&mut self, key_event: KeyEvent) {
+        if !self.is_armed() && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        {
+            // Swallow and re-arm: sliding debounce. Ring the bell so the
+            // user hears that their keystroke was dropped.
+            Self::ring_bell();
+            self.disarm();
+            return;
+        }
         if self.try_handle_shortcut(&key_event) {
             return;
         }
@@ -524,7 +575,8 @@ impl Renderable for ApprovalOverlay {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.list.render(area, buf);
+        self.list
+            .render_with_selection_visible(area, buf, self.is_armed());
     }
 
     fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
@@ -915,6 +967,12 @@ mod tests {
         AbsolutePathBuf::from_absolute_path(path).expect("absolute path")
     }
 
+    /// Pretend the arming/debounce window has already elapsed so tests can
+    /// exercise the post-arm behavior without sleeping.
+    fn force_armed(view: &mut ApprovalOverlay) {
+        view.armed_at = Instant::now() - Duration::from_millis(1);
+    }
+
     fn render_overlay_lines(view: &ApprovalOverlay, width: u16) -> String {
         let height = view.desired_height(width);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
@@ -977,7 +1035,12 @@ mod tests {
     fn ctrl_c_aborts_and_clears_queue() {
         let (tx, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
-        let mut view = ApprovalOverlay::new(make_exec_request(), tx, Features::with_defaults());
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         view.enqueue_request(make_exec_request());
         assert_eq!(CancellationEvent::Handled, view.on_ctrl_c());
         assert!(view.queue.is_empty());
@@ -988,8 +1051,14 @@ mod tests {
     fn shortcut_triggers_selection() {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
-        let mut view = ApprovalOverlay::new(make_exec_request(), tx, Features::with_defaults());
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         assert!(!view.is_complete());
+        force_armed(&mut view);
         view.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         // We expect at least one thread-scoped approval op message in the queue.
         let mut saw_op = false;
@@ -1006,7 +1075,12 @@ mod tests {
     fn resolved_request_dismisses_overlay_without_emitting_abort() {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
-        let mut view = ApprovalOverlay::new(make_exec_request(), tx, Features::with_defaults());
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
 
         assert!(
             view.dismiss_app_server_request(&ResolvedAppServerRequest::ExecApproval {
@@ -1041,8 +1115,10 @@ mod tests {
             },
             tx,
             Features::with_defaults(),
+            FrameRequester::test_dummy(),
         );
 
+        force_armed(&mut view);
         view.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
 
         let event = rx.try_recv().expect("expected select-agent-thread event");
@@ -1069,6 +1145,7 @@ mod tests {
             },
             tx,
             Features::with_defaults(),
+            FrameRequester::test_dummy(),
         );
 
         assert_snapshot!(
@@ -1102,7 +1179,9 @@ mod tests {
             },
             tx,
             Features::with_defaults(),
+            FrameRequester::test_dummy(),
         );
+        force_armed(&mut view);
         view.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
         let mut saw_op = false;
         while let Ok(ev) = rx.try_recv() {
@@ -1159,7 +1238,9 @@ mod tests {
             },
             tx,
             Features::with_defaults(),
+            FrameRequester::test_dummy(),
         );
+        force_armed(&mut view);
         view.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
 
         assert!(
@@ -1184,7 +1265,12 @@ mod tests {
             additional_permissions: None,
         };
 
-        let view = ApprovalOverlay::new(exec_request, tx, Features::with_defaults());
+        let view = ApprovalOverlay::new(
+            exec_request,
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, view.desired_height(/*width*/ 80)));
         view.render(
             Rect::new(0, 0, 80, view.desired_height(/*width*/ 80)),
@@ -1308,9 +1394,14 @@ mod tests {
     fn permissions_session_shortcut_submits_session_scope() {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
-        let mut view =
-            ApprovalOverlay::new(make_permissions_request(), tx, Features::with_defaults());
+        let mut view = ApprovalOverlay::new(
+            make_permissions_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
 
+        force_armed(&mut view);
         view.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
 
         let mut saw_op = false;
@@ -1354,7 +1445,12 @@ mod tests {
             }),
         };
 
-        let view = ApprovalOverlay::new(exec_request, tx, Features::with_defaults());
+        let view = ApprovalOverlay::new(
+            exec_request,
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         let mut buf = Buffer::empty(Rect::new(0, 0, 120, view.desired_height(/*width*/ 120)));
         view.render(
             Rect::new(0, 0, 120, view.desired_height(/*width*/ 120)),
@@ -1404,7 +1500,12 @@ mod tests {
             }),
         };
 
-        let view = ApprovalOverlay::new(exec_request, tx, Features::with_defaults());
+        let view = ApprovalOverlay::new(
+            exec_request,
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         assert_snapshot!(
             "approval_overlay_additional_permissions_prompt",
             normalize_snapshot_paths(render_overlay_lines(&view, /*width*/ 120))
@@ -1415,7 +1516,12 @@ mod tests {
     fn permissions_prompt_snapshot() {
         let (tx, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
-        let view = ApprovalOverlay::new(make_permissions_request(), tx, Features::with_defaults());
+        let view = ApprovalOverlay::new(
+            make_permissions_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         assert_snapshot!(
             "approval_overlay_permissions_prompt",
             normalize_snapshot_paths(render_overlay_lines(&view, /*width*/ 120))
@@ -1450,7 +1556,12 @@ mod tests {
             additional_permissions: None,
         };
 
-        let view = ApprovalOverlay::new(exec_request, tx, Features::with_defaults());
+        let view = ApprovalOverlay::new(
+            exec_request,
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, view.desired_height(/*width*/ 100)));
         view.render(
             Rect::new(0, 0, 100, view.desired_height(/*width*/ 100)),
@@ -1517,7 +1628,13 @@ mod tests {
     fn enter_sets_last_selected_index_without_dismissing() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut view = ApprovalOverlay::new(make_exec_request(), tx, Features::with_defaults());
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
+        force_armed(&mut view);
         view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert!(
@@ -1537,5 +1654,113 @@ mod tests {
             }
         }
         assert_eq!(decision, Some(ReviewDecision::Approved));
+    }
+
+    fn selected_cell_is_highlighted(view: &ApprovalOverlay, width: u16) -> bool {
+        use ratatui::style::Color;
+        use ratatui::style::Modifier;
+
+        let height = view.desired_height(width);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        view.render(Rect::new(0, 0, width, height), &mut buf);
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                if cell.fg == Color::Cyan && cell.modifier.contains(Modifier::BOLD) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn shortcut_ignored_during_arming_window() {
+        let (tx, mut rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx);
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
+        // Deliberately skip force_armed: the overlay is still disarmed.
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            !view.is_complete(),
+            "shortcut should be swallowed while overlay is still arming"
+        );
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, AppEvent::SubmitThreadOp { .. }),
+                "no approval op should be emitted during the arming window"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_ignored_during_arming_window() {
+        let (tx, mut rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx);
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
+        view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            !view.is_complete(),
+            "Enter should be swallowed while arming"
+        );
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, AppEvent::SubmitThreadOp { .. }),
+                "no approval op should be emitted during the arming window"
+            );
+        }
+    }
+
+    #[test]
+    fn keypress_during_arming_window_slides_timer() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx);
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
+        // Manually put the overlay on the brink of being armed.
+        view.armed_at = Instant::now() + Duration::from_millis(5);
+        let before = view.armed_at;
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            view.armed_at > before,
+            "each suppressed keystroke should push armed_at further into the future"
+        );
+        assert!(!view.is_armed(), "overlay should still be disarmed");
+    }
+
+    #[test]
+    fn selection_highlight_hidden_during_arming_window() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx);
+        let mut view = ApprovalOverlay::new(
+            make_exec_request(),
+            tx,
+            Features::with_defaults(),
+            FrameRequester::test_dummy(),
+        );
+        assert!(
+            !selected_cell_is_highlighted(&view, 80),
+            "no cyan+bold highlight should be rendered while the overlay is still arming"
+        );
+
+        force_armed(&mut view);
+        assert!(
+            selected_cell_is_highlighted(&view, 80),
+            "selected row should be cyan+bold once the overlay is armed"
+        );
     }
 }
